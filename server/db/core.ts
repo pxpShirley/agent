@@ -151,6 +151,20 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_pending_session ON pending_questions(session_id);
 `);
 
+// 滚动摘要（P2 · 2026-11-14）：预算装不下的早期对话压缩成一段**原文摘录**。
+// 只存原句，不调模型 —— 摘要会长期留在上下文里，模型一旦编造就污染之后每一轮。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS session_summaries (
+    session_id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,             -- 事实句摘录，换行符分隔；非生成文本
+    up_to_message_id TEXT,            -- 已压缩到哪条消息；同 id 重复调用直接跳过（幂等）
+    source_chars INTEGER NOT NULL DEFAULT 0,
+    turns INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`);
+
 // ---- 轻量迁移：为旧库补列 ----
 function ensureColumn(table: string, column: string, ddl: string) {
   try {

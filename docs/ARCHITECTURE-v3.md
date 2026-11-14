@@ -3,6 +3,7 @@
 > 本文是**后续开发的总纲**。每一条设计都锚定现有代码位置、给出数据结构、接口签名与迁移步骤。
 > 范围外（本期不做）：鉴权 / 多用户隔离、沙箱执行提权。
 > 事实基线（2026-11-13 · P1 后）：`MAX_AGENT_ITERATIONS=6`；上下文由 `server/context/assemble.ts` 的 `assembleContext()` 唯一装配，预算由 `server/context/budget.ts` 按 `min(模型窗口, AGENT_CONTEXT_CAP)` 分配，历史字符数与条数均由预算推导；记忆注入 `selectMemories(charBudget=1800, maxItems=12, snippetMax=160)`；提示词 11 条行为约束 + 5 条输出纪律；工具注册表 `server/tools/registry.ts`（按 owner 动态裁剪）。
+> 事实基线补充（2026-11-14 · P2 后）：`assembleContext()` 会把上一轮压好的滚动摘要作为**固定段**接在 system 末尾（实测字符数扣预算）；摘要存于 `session_summaries`，是 messages 的**原文分句摘录**，不调模型、不伪造对话轮。
 > ⚠️ 旧的 `buildHistory(12 轮 / 6000 字符)` 与 `MEMORY_CONTEXT_LIMIT` 硬编码已移除，勿再引用。
 
 ---
@@ -32,7 +33,7 @@
 3. **可观测有表无视图** —— `agent_runs` 已记录 `tools_used/outcome/model`，但无 trace 视图，且**主循环内部决策未落span**。
 4. **无回归网** —— `scripts/` 下是一次性探针，改 prompt/模型无法判断整体是变好还是变坏。
 
-> **落地进度（2026-11-13）**：短板 2（记忆检索化 `selectMemories`）、短板 3（回放级 `agent_spans` + trace 视图）已落地；短板 1 的「无 token 预算」已由 P1 `server/context/assemble.ts` 解决（统一预算装配），「无滚动摘要」仍是 P2 待办；短板 4 的 Evals 骨架已落地。本节原始描述保留作设计起点。
+> **落地进度（2026-11-14）**：四块短板均已落地 —— 短板 2 记忆检索化 `selectMemories`；短板 3 回放级 `agent_spans` + trace 视图；短板 1 的「无 token 预算」由 P1 `server/context/assemble.ts` 解决（统一预算装配），「无滚动摘要」由 P2 `server/context/summarize.ts` 解决（确定性原文摘录）；短板 4 Evals 骨架已落地。本节原始描述保留作设计起点，**以实现为准**。
 
 ---
 
@@ -183,6 +184,37 @@ export async function compactOldTurns(sessionId: string, keepRecent: number): Pr
 - 保留最近 K 轮原文（K 由预算算，建议 6~8），更早的轮次压缩为 `【历史摘要】…`。
 - 摘要**异步生成**（不阻塞当前轮），用便宜模型/短提示，只压事实与结论，不压情绪。
 - 幂等：同一session 只保留一条最新摘要，重复调用覆盖。
+
+> **落地差异（2026-11-14 · 以实现为准）**
+>
+> ① **刻意不调模型**。原设计写「用便宜模型/短提示生成摘要」，实现改为**确定性原文摘录**：
+> 摘要会长期留在上下文里，模型一旦编造，污染的是**之后每一轮**；而且「让模型记住早期对话」
+> 这件事，不能把判定交给被判定方。`summarize.ts` 不 import 任何 llm 模块、不发请求。
+> 抽取只保留含时间 / 数字 / 用户意图 / 结论 / 专名的**原文分句**，按分数取、**按原文时序出**、
+> 去重、受 `maxChars` 约束；没有事实句就返回空串并不写库（宁可没有摘要，也不拿寒暄凑数）；
+> 单句超 cap 时整句跳过而不是截断 —— 截断会造出一句没人说过的话。
+>
+> ② **落库与签名**。用新表 `session_summaries`（不动 `messages` schema），一 session 一条、
+> 幂等覆盖。实际签名是 `compactOldTurns(sessionId, dropped, maxChars)`，**不是** `keepRecent`：
+> `buildHistory()` 现在把因预算被丢下的**全量**更早消息作为 `dropped` 返回（以前它们连
+> 「被丢下」都没记录、直接蒸发）。摘要 = f(全部 dropped) 全量重算，**不把旧摘要当输入**，
+> 因此不会累积漂移、重复调用天然幂等；幂等键是 `up_to_message_id`（被丢下的最后一条 id）。
+>
+> ③ **注入位置**。摘要**不塞进 `history`** —— 那会伪造一条用户/助手说过的话；而是作为 system
+> 末尾的固定段，`systemChars` 实测后由 `allocate()` 自动扣减，与 §3.1 的「固定段实测」纪律
+> 完全一致，不另开预算。`systemOverride`（调度器晨报/复盘）整段替换 system，不注入摘要。
+>
+> ④ **上限由预算推导，不新增魔法数**：`summaryBudgetChars = floor(allocation.historyChars / 2)`
+> —— 摘要最多占历史预算一半，保证近轮原文始终有空间。摘要变长 → 下轮 system 变重 →
+> 历史预算变小 → 上限收紧，构成负反馈，不会震荡膨胀。
+>
+> ⑤ **异步与降级**：主循环 `void compactOldTurns(...)`，不 await、不阻塞本轮；同 session
+> in-flight 去重；全链路 try/catch，摘要表异常绝不影响用户这一轮。摘要在**下一轮**才生效，
+> 这是设计使然。情绪/语气/态度会丢，是「只压事实与结论」的刻意取舍。
+>
+> ⑥ **红线不变**：摘要是 messages 原文摘录，**不是 trace 文本**；trace 文本任何情况都不得回灌
+> 模型上下文。回归见 `scripts/context-summary-probe.ts`（挂 `npm test`，含「摘要每一行都是
+> 原文分句」「幂等不重复写库」「预算守恒」「异常静默」「不调模型」等断言）。
 
 ### 3.3 记忆检索化（把"注入"换成"召回"）
 
@@ -351,7 +383,7 @@ export interface Skill {
 | **P1** | ✅ **多工具并发执行已落地**（只读白名单 + `Promise.all`） | `parallel_rounds > 0` 且 tool 消息按原序回填 |
 | **P1** | ✅ **记忆检索化（`selectMemories`）已落地** | `scripts/memory-select-probe.ts` 26 项全绿；相关记忆零工具调用即可命中 |
 | **P1** | ✅ **预算驱动上下文装配已落地**（`server/context/budget.ts` + `assemble.ts`，`assembleContext` 为唯一出口） | `scripts/context-budget-probe.ts` 55 项全绿；历史上限/条数由预算推导，12 轮 / 6000 字符硬编码已移除 |
-| **P2** | 滚动摘要 `compactOldTurns` | 长会话（>30 轮）早期内容仍能被引用 |
+| **P2** | ✅ **滚动摘要已落地**（`server/context/summarize.ts` + `session_summaries`，`compactOldTurns`；**确定性原文摘录，不调模型**） | 长会话（>30 轮）早期事实仍能被引用；`scripts/context-summary-probe.ts` 全绿，摘要作为 system 固定段计入预算，不伪造对话轮 |
 | **P3** | Skills 包化（先抽1~2 个域试点） | 新增能力不改编排主流程 |
 
 **每阶段强制**：`npm test` + `npm run eval` 全绿，且对照 evals 确认无退化。

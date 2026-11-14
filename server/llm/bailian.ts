@@ -17,6 +17,7 @@ import { activeToolDefs, execTool, askUser } from '../tools/registry.js';
 import type { ToolContext } from '../tools/registry.js';
 import { MAX_AGENT_ITERATIONS } from '../agent.js';
 import { assembleContext } from '../context/assemble.js';
+import { compactOldTurns } from '../context/summarize.js';
 import { guardBareQuestion, couldBeBareQuestion } from '../clarify.js';
 import type { ClarifyCtx } from '../clarify.js';
 import { SpanCollector, summarizeText } from '../trace.js';
@@ -343,8 +344,16 @@ export async function* runBailianAgentTurn(opts: AgentTurnOptions): AsyncGenerat
       `context budget · effective=${a.effectiveTokens}t · fixed=${a.fixedChars}c` +
         ` · history上限=${a.historyChars}c/${a.maxTurns}轮 · 实用=${assembled.stats.historyChars}c` +
         ` · memory=${assembled.stats.memoryCount}条 · trimmed=${assembled.stats.trimmed}` +
+        ` · summary=${assembled.stats.summaryChars}c · dropped=${assembled.stats.droppedCount}` +
         ` · tight=${a.tight} · overBudget=${a.overBudget}`
     );
+  }
+
+  // P2 滚动摘要：只在真的有更早消息被预算丢下时异步压缩，void 不阻塞本轮。
+  // 压缩只做确定性原文摘录、不调模型；失败静默，绝不冒泡影响用户这一轮。
+  // 调度器晨报/复盘用 systemOverride 整段替换 system，没有对话历史摘要，跳过。
+  if (!systemOverride && assembled.dropped.length) {
+    void compactOldTurns(sessionId, assembled.dropped, assembled.stats.summaryBudgetChars);
   }
 
   // 活动流遥测：把本轮 agent 自主动作写入 agent_runs，让指挥舱「活动流」有真实内容

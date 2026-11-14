@@ -24,6 +24,7 @@ export * from './db/artifacts.js';
 export * from './db/proactive.js';
 export * from './db/ops.js';
 export * from './db/music.js';
+export * from './db/summaries.js';
 
 import { db } from './db/core.js';
 export default db;

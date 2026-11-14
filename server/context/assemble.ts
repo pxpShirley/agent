@@ -20,6 +20,8 @@ import * as db from '../db.js';
 import { buildMemoryContext, buildSystemPrompt } from '../agent.js';
 import { createBudget, allocate } from './budget.js';
 import type { Allocation, TokenBudget } from './budget.js';
+import { SUMMARY_HEADER } from './summarize.js';
+import type { SummaryTurn } from './summarize.js';
 
 export interface ToolDef {
   name: string;
@@ -59,22 +61,27 @@ export interface HistoryMessage {
  *  ② 遇到装不下就 break 而不是 continue —— 必须保证取到的是**连续的最近若干轮**，
  *     否则会跳过最近那条长消息、反而塞进更老的，语义更差。
  * 当前这条用户消息通常已落库，跳过它避免模型看两遍。
+ *
+ * P2（2026-11-14）：break 时把**所有更早的消息**（含刚好没装下的那条）作为
+ * dropped 返回，交给主循环异步压成滚动摘要。以前它们连「被丢下」都没记录、
+ * 直接蒸发。dropped 是**全量**而非增量，摘要可全量重算，天然幂等、不累积漂移。
  */
 export function buildHistory(
   sessionId: string,
   current: string,
   maxChars: number,
   maxTurns: number
-): { history: HistoryMessage[]; trimmed: boolean } {
+): { history: HistoryMessage[]; trimmed: boolean; dropped: SummaryTurn[] } {
   let rows: any[] = [];
   try {
     rows = db.getMessagesBySession(sessionId);
   } catch {
-    return { history: [], trimmed: false };
+    return { history: [], trimmed: false, dropped: [] };
   }
   const picked: HistoryMessage[] = [];
   let chars = 0;
   let trimmed = false;
+  let dropped: SummaryTurn[] = [];
   const cur = String(current || '').trim();
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
@@ -85,12 +92,19 @@ export function buildHistory(
     if (i === rows.length - 1 && r.role === 'user' && c === cur) continue;
     if (picked.length >= maxTurns || chars + c.length > maxChars) {
       trimmed = true;
+      dropped = rows
+        .slice(0, i + 1)
+        .filter(
+          (x) =>
+            (x.role === 'user' || x.role === 'assistant') && String(x.content || '').trim()
+        )
+        .map((x) => ({ id: String(x.id), role: x.role, content: String(x.content).trim() }));
       break;
     }
     picked.unshift({ role: r.role as 'user' | 'assistant', content: c });
     chars += c.length;
   }
-  return { history: picked, trimmed };
+  return { history: picked, trimmed, dropped };
 }
 
 export interface AssembleOptions {
@@ -117,6 +131,10 @@ export interface AssembledContext {
   toolDefs: ToolDef[];
   tools: ReturnType<typeof toOpenAiTools>;
   history: HistoryMessage[];
+  /** 本轮注入 system 的早期对话摘要原文（无摘要时为空串） */
+  summary: string;
+  /** 因预算被丢下的更早消息（按原序）；主循环拿去异步压缩，装配器不写库 */
+  dropped: SummaryTurn[];
   budget: TokenBudget;
   allocation: Allocation;
   stats: {
@@ -130,6 +148,12 @@ export interface AssembledContext {
     memoryCount: number;
     /** 有更早的历史因预算/条数护栏被丢下 */
     trimmed: boolean;
+    /** 注入 system 的摘要字符数（已计入 systemChars，不另开预算） */
+    summaryChars: number;
+    /** 被丢下的更早消息条数 */
+    droppedCount: number;
+    /** 本轮推导出的摘要字符上限，供主循环压缩用 */
+    summaryBudgetChars: number;
   };
 }
 
@@ -142,8 +166,17 @@ export function assembleContext(opts: AssembleOptions): AssembledContext {
 
   // systemOverride 路径下系统提示被整段替换，记忆区块没有注入点，别白查库
   const memory = opts.systemOverride ? '' : buildMemoryContext(opts.owner, message);
-  const system =
+  const baseSystem =
     opts.systemOverride || buildSystemPrompt(memory, opts.toolDefs.map((t) => t.name));
+
+  // P2：上一轮压好的摘要作为**固定段**接在 system 末尾。
+  // 不塞进 history —— 那会伪造一条用户/助手说过的话；也不单独开一段预算 ——
+  // systemChars 是实测值，allocate() 会自动扣减，与 P1「固定段实测」纪律一致。
+  // 调度器晨报/复盘整段替换 system，本就不带对话历史，摘要也不注入。
+  const prior = opts.systemOverride ? null : db.getSessionSummary(opts.sessionId);
+  const summary = prior?.content ? prior.content : '';
+  const summaryBlock = summary ? `\n\n# ${SUMMARY_HEADER}\n${summary}` : '';
+  const system = baseSystem + summaryBlock;
   const currentChars = opts.currentChars ?? message.length;
 
   const allocation = allocate(budget, {
@@ -152,12 +185,17 @@ export function assembleContext(opts: AssembleOptions): AssembledContext {
     toolsChars,
     currentChars,
   });
-  const { history, trimmed } = buildHistory(
+  const { history, trimmed, dropped } = buildHistory(
     opts.sessionId,
     message,
     allocation.historyChars,
     allocation.maxTurns
   );
+
+  // 摘要上限由**本轮**历史预算推导：最多占一半，保证近轮原文始终有空间。
+  // 这是比例约束，不是「摘要该占多少 token」的拍脑袋常数；摘要越长，下轮
+  // system 越重、历史预算越小、上限随之收紧 → 负反馈，不会震荡膨胀。
+  const summaryBudgetChars = Math.max(0, Math.floor(allocation.historyChars / 2));
 
   return {
     system,
@@ -165,6 +203,8 @@ export function assembleContext(opts: AssembleOptions): AssembledContext {
     toolDefs: opts.toolDefs,
     tools,
     history,
+    summary,
+    dropped,
     budget,
     allocation,
     stats: {
@@ -176,6 +216,9 @@ export function assembleContext(opts: AssembleOptions): AssembledContext {
       turns: history.length,
       memoryCount: !memory || /暂无记录/.test(memory) ? 0 : memory.split('\n').length,
       trimmed,
+      summaryChars: summary.length,
+      droppedCount: dropped.length,
+      summaryBudgetChars,
     },
   };
 }
