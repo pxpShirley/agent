@@ -4,6 +4,7 @@
 > 范围外（本期不做）：鉴权 / 多用户隔离、沙箱执行提权。
 > 事实基线（2026-11-13 · P1 后）：`MAX_AGENT_ITERATIONS=6`；上下文由 `server/context/assemble.ts` 的 `assembleContext()` 唯一装配，预算由 `server/context/budget.ts` 按 `min(模型窗口, AGENT_CONTEXT_CAP)` 分配，历史字符数与条数均由预算推导；记忆注入 `selectMemories(charBudget=1800, maxItems=12, snippetMax=160)`；提示词 11 条行为约束 + 5 条输出纪律；工具注册表 `server/tools/registry.ts`（按 owner 动态裁剪）。
 > 事实基线补充（2026-11-14 · P2 后）：`assembleContext()` 会把上一轮压好的滚动摘要作为**固定段**接在 system 末尾（实测字符数扣预算）；摘要存于 `session_summaries`，是 messages 的**原文分句摘录**，不调模型、不伪造对话轮。
+> 事实基线补充（2026-12-11 · 全面升级后）：技能包注册表 `server/skills/registry.ts`（六包，无 tools 字段、触发确定性、做法按需展开）；主循环每轮调用 `guardBudget()` 做 iteration 级减法（system 与最近 2 轮不动、tool 结果用占位符保配对）；`agent_runs` 落供应商实测 `prompt_tokens/completion_tokens`（缺数据留 null，绝不拿估算冒充）；Skills 6 个包 + 预算守卫 + token 采集三套探针挂 `npm test`。
 > ⚠️ 旧的 `buildHistory(12 轮 / 6000 字符)` 与 `MEMORY_CONTEXT_LIMIT` 硬编码已移除，勿再引用。
 
 ---
@@ -169,6 +170,19 @@ export function allocate(budget: TokenBudget): {
 > 扣减后剩余全给历史；`memoryCount` 由 `assembleContext().stats` 给出，条数护栏也由预算
 > 推导。总预算只有 `AGENT_CONTEXT_CAP` 一个可配置量，能力上限（模型窗口）与成本上限
 > （每轮 cap）取 min。回归见 `scripts/context-budget-probe.ts`（55 项）。
+>
+> **L0+ ③ 轮内预算守卫（2026-12-11）**：按增补 A9/D2 把「turn 级装配」与「iteration 级守卫」
+> 拆成两个 API。`guardBudget(messages, opts)` 是纯减法：每轮 `streamCompat()` 之前调用，
+> 裁剪顺序为 ①最旧 tool 结果→**占位符替换**（不删除——`tool_call_id` 必须有对应消息，
+> 否则 DeepSeek 对孤立 tool_calls 报错）②最旧工具调用对→整组删 ③更早原文轮→整条删；
+> system 与最近 2 轮绝不碰。结果只进只读 trace，不回灌 prompt。回归见
+> `scripts/guard-budget-probe.ts`（29 项，含配对不变量与裁剪顺序断言）。
+>
+> **token 采集闭环（2026-12-11）**：`stream_options.include_usage` → 末帧 usage 解析
+> （⚠️ 末帧 `choices:[]` 无 delta，必须在 delta 判断**之前**抽，否则永远采不到）→
+> 累加进 `agent_runs.prompt_tokens/completion_tokens`。缺任一值整轮留 null，不用估算补。
+> 这样 `charsPerToken` 才有实测校准依据，否则只是把「6000 字符」换成「1.5」的新魔法数。
+> 回归见 `scripts/token-usage-probe.ts`（26 项）。
 
 ### 3.2 滚动摘要
 
@@ -358,15 +372,39 @@ scripts/run-evals.ts    运行器：临时库隔离 → 驱动真实引擎 → �
 export interface Skill {
   name: string;
   description: string;        // 何时用（进系统提示的能力清单）
-  loadInstructions: () => string; // 用时展开的详细做法（按需进上下文）
-  tools?: string[];           // 需要的工具
+  triggers: SkillTrigger[];   // 确定性触发判据（关键词组 + 权重），不调模型
+  instructions: string;       // 命中后才展开的做法（按需进上下文）
+  // ⚠️ 故意没有 tools 字段 —— 见下方「落地差异」
 }
 ```
 
 **约定**：
 - Skill 说明书是**代码**，不是运行时文件（沿用单进程部署的现状）。
-- 提示词只列 `name + description`（省 token），命中后才 `loadInstructions()`。
+- 提示词只列 `name + description`（省 token），命中后才展开 `instructions`。
 - 首批候选：`睡眠作息`、`行程规划`、`产物整理`。
+
+> **落地差异（2026-12-11 · 以实现为准）**
+>
+> ① **删掉原设计的 `tools?: string[]`**（增补 v3.2 · D7）：它会引入「第二份工具清单」，
+> 与 `tools/registry.ts` 作为唯一真相源直接冲突——能力清单漂移正是靠单一真相源修掉的旧坑。
+> Skill 只管「某类任务怎么做」，能不能调某个能力继续由 `Tool.enabled(ctx)` 决定。
+> 探针断言 `Skill` 接口无 tools 字段、且 instructions 里出现的工具名都真实存在。
+>
+> ② **触发是确定性判据**：用户原话按关键词组匹配，返回命中原词供人工复核
+> （与 F2 的「启发式布尔要摊开原文」同一纪律）；同组多词加权、跨组累加、按分数排序。
+> ⚠️ 词表宁窄勿宽：「音量没问题」曾因词表含泛词「音量」被误判为要点歌——
+> 与「松一点被当成 1 点」同源。收紧后只留「来点音乐 / 放歌」等明确动作词组。
+>
+> ③ **接线**：`assembleContext()` 按本轮原话 `buildSkillSection()`，一次最多展开 2 个包，
+> 做法作为 system 固定段实测计入 `systemChars` 扣预算；`systemOverride`（调度器晨报）不注入。
+> 未命中时 system 与 P1 字节级一致（探针已断言）。
+>
+> ④ **运行时包只用真实能力**：首批六个包（睡眠作息 / 行程规划 / 产物整理 / 记忆整理 /
+> 情绪陪伴 / 音乐陪伴）引用的工具全部存在。平台侧的 UI/UX 设计智能与 3D 生成是
+> **开发期工具**，星澜运行时没有对应执行器——不把它们伪装成运行时 Skill 欺骗用户。
+> 情绪包覆盖危机场景时明确声明「不能替代专业帮助」，不虚构干预能力。
+>
+> 回归见 `scripts/skills-probe.ts`（挂 `npm test`）。
 
 **为什么排在后**：能力包化是组织性收益，不解决当下的"聊得久"。先做 L1。
 
@@ -384,7 +422,7 @@ export interface Skill {
 | **P1** | ✅ **记忆检索化（`selectMemories`）已落地** | `scripts/memory-select-probe.ts` 26 项全绿；相关记忆零工具调用即可命中 |
 | **P1** | ✅ **预算驱动上下文装配已落地**（`server/context/budget.ts` + `assemble.ts`，`assembleContext` 为唯一出口） | `scripts/context-budget-probe.ts` 55 项全绿；历史上限/条数由预算推导，12 轮 / 6000 字符硬编码已移除 |
 | **P2** | ✅ **滚动摘要已落地**（`server/context/summarize.ts` + `session_summaries`，`compactOldTurns`；**确定性原文摘录，不调模型**） | 长会话（>30 轮）早期事实仍能被引用；`scripts/context-summary-probe.ts` 全绿，摘要作为 system 固定段计入预算，不伪造对话轮 |
-| **P3** | Skills 包化（先抽1~2 个域试点） | 新增能力不改编排主流程 |
+| **P3** | ✅ **Skills 包化已落地**（2026-12-11：`server/skills/types.ts` + `registry.ts`，六个包、无 tools 字段、确定性触发、按需展开；接线装配器实测扣预算） | 新增能力不改编排主流程；`scripts/skills-probe.ts` 43 项全绿。配套完成 L0+③ 轮内预算守卫（`guardBudget`，29 项）与 token usage 采集闭环（26 项） |
 
 **每阶段强制**：`npm test` + `npm run eval` 全绿，且对照 evals 确认无退化。
 

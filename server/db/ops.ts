@@ -39,6 +39,10 @@ export interface AgentRunRecord {
   parallel_rounds: number | null;
   /** 整轮耗时（ms） */
   latency_ms: number | null;
+  /** 供应商实测的 prompt token；未返回 usage 时为 null（绝不用估算值冒充） */
+  prompt_tokens: number | null;
+  /** 供应商实测的 completion token；未返回 usage 时为 null */
+  completion_tokens: number | null;
   /**
    * 这次 run 是谁发起的：'user'（用户说话触发的对话）| 'proactive'（调度器主动发起）。
    * 没有它，trace 视图里「用户问了一句」和「星澜自己开口」看起来一模一样，
@@ -63,11 +67,14 @@ export function addAgentRun(run: Partial<AgentRunRecord> & { id?: string }): Age
     latency_ms: run.latency_ms ?? null,
     // 不传即视为用户对话：只有调度器会显式传 'proactive'
     source: run.source ?? 'user',
+    // 实测 token：没采到就是 null，不用估算值填充（见 core.ts 注释）
+    prompt_tokens: run.prompt_tokens ?? null,
+    completion_tokens: run.completion_tokens ?? null,
     created_at: now(),
   };
   db.prepare(
-    `INSERT INTO agent_runs (id,session_id,prompt,intent,tools_used,outcome,model,iterations,tool_calls_count,parallel_rounds,latency_ms,source,created_at)
-     VALUES (@id,@session_id,@prompt,@intent,@tools_used,@outcome,@model,@iterations,@tool_calls_count,@parallel_rounds,@latency_ms,@source,@created_at)`
+    `INSERT INTO agent_runs (id,session_id,prompt,intent,tools_used,outcome,model,iterations,tool_calls_count,parallel_rounds,latency_ms,source,prompt_tokens,completion_tokens,created_at)
+     VALUES (@id,@session_id,@prompt,@intent,@tools_used,@outcome,@model,@iterations,@tool_calls_count,@parallel_rounds,@latency_ms,@source,@prompt_tokens,@completion_tokens,@created_at)`
   ).run(row);
   return row;
 }

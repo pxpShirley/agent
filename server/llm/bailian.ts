@@ -17,6 +17,7 @@ import { activeToolDefs, execTool, askUser } from '../tools/registry.js';
 import type { ToolContext } from '../tools/registry.js';
 import { MAX_AGENT_ITERATIONS } from '../agent.js';
 import { assembleContext } from '../context/assemble.js';
+import { guardBudget } from '../context/budget.js';
 import { compactOldTurns } from '../context/summarize.js';
 import { guardBareQuestion, couldBeBareQuestion } from '../clarify.js';
 import type { ClarifyCtx } from '../clarify.js';
@@ -95,7 +96,30 @@ interface ToolCall {
   name: string;
   arguments: string;
 }
-type StreamChunk = { kind: 'text'; content: string } | { kind: 'end'; toolCalls: ToolCall[] };
+type TokenUsage = { promptTokens: number; completionTokens: number };
+type StreamChunk =
+  | { kind: 'text'; content: string }
+  | { kind: 'end'; toolCalls: ToolCall[]; usage: TokenUsage | null };
+
+/**
+ * 从一帧 SSE JSON 里抽 usage。纯函数、可离线探针。
+ *
+ * ⚠️ 两个真实坑（不处理就永远采不到）：
+ *  ① 多数兼容端点把 usage 放在**最后一帧**，那一帧 `choices: []`，**没有 delta**——
+ *     解析函数必须在 delta 判断之前先取 usage；
+ *  ② 字段命名不统一：OpenAI 用 prompt_tokens/completion_tokens，
+ *     部分代理用 promptTokens/completionTokens，两者都认。
+ * 缺任一值就返回 null：半个用量没意义，也不能拿估算补。
+ */
+export function extractUsage(json: any): TokenUsage | null {
+  const u = json?.usage;
+  if (!u) return null;
+  const p = Number(u.prompt_tokens ?? u.promptTokens);
+  const c = Number(u.completion_tokens ?? u.completionTokens);
+  if (!Number.isFinite(p) || p < 0 || !Number.isFinite(c) || c < 0) return null;
+  if (p === 0 && c === 0) return null;
+  return { promptTokens: p, completionTokens: c };
+}
 
 /** DeepSeek 的 deepseek-reasoner 不支持 function calling / temperature，需单独降级处理 */
 function isReasoningModel(model: string): boolean {
@@ -115,6 +139,9 @@ async function* streamCompat(
     stream: true,
     // reasoner 的 max_tokens 要同时容纳思维链与正文，给足空间
     max_tokens: reasoning ? 4000 : 1500,
+    // AI 范式升级：让供应商在末帧带真实 usage。不支持的端点会忽略此参数，
+    // extractUsage 返回 null，绝不伪造——预算校准宁可缺数据也不要假数据。
+    stream_options: { include_usage: true },
   };
   if (tools.length && !reasoning) body.tools = tools;
   // reasoner 不接受 temperature / top_p
@@ -135,6 +162,7 @@ async function* streamCompat(
   let buf = '';
   let acc: ToolCall[] = [];
   let sawToolCalls = false;
+  let usage: TokenUsage | null = null;
   // eslint-disable-next-line no-constant-condition
   while (true) {
     const { done, value } = await reader.read();
@@ -153,6 +181,10 @@ async function* streamCompat(
       } catch {
         continue;
       }
+      // ⚠️ usage 通常在 choices:[] 的末帧，没有 delta——必须在 delta 判断之前抽，
+      //    否则会 continue 掉，采集永远为 null。
+      const seen = extractUsage(json);
+      if (seen) usage = seen;
       const delta = json?.choices?.[0]?.delta;
       if (!delta) continue;
       if (typeof delta.content === 'string' && delta.content) {
@@ -171,9 +203,9 @@ async function* streamCompat(
     }
   }
   if (sawToolCalls) {
-    yield { kind: 'end', toolCalls: acc.filter(Boolean).map((t) => ({ id: t.id, name: t.name, arguments: t.arguments })) };
+    yield { kind: 'end', toolCalls: acc.filter(Boolean).map((t) => ({ id: t.id, name: t.name, arguments: t.arguments })), usage };
   } else {
-    yield { kind: 'end', toolCalls: [] };
+    yield { kind: 'end', toolCalls: [], usage };
   }
 }
 
@@ -345,6 +377,7 @@ export async function* runBailianAgentTurn(opts: AgentTurnOptions): AsyncGenerat
         ` · history上限=${a.historyChars}c/${a.maxTurns}轮 · 实用=${assembled.stats.historyChars}c` +
         ` · memory=${assembled.stats.memoryCount}条 · trimmed=${assembled.stats.trimmed}` +
         ` · summary=${assembled.stats.summaryChars}c · dropped=${assembled.stats.droppedCount}` +
+        ` · skills=${assembled.stats.skills.map((s) => s.name).join(',') || 'none'}` +
         ` · tight=${a.tight} · overBudget=${a.overBudget}`
     );
   }
@@ -374,13 +407,33 @@ export async function* runBailianAgentTurn(opts: AgentTurnOptions): AsyncGenerat
         latency_ms: Date.now() - startedAt,
         // 调度器生成晨报/复盘时传 'proactive'，其余默认 'user'
         source: opts.source ?? 'user',
+        // 实测 token：只在每次模型调用都返回 usage 时才落库，否则留 null
+        // （「部分成本」比「没有成本」更容易误导校准，宁缺勿假）
+        prompt_tokens: !usageMissing && usageCalls > 0 ? usagePrompt : null,
+        completion_tokens: !usageMissing && usageCalls > 0 ? usageCompletion : null,
       });
+      // 实测 token 只进只读 trace（可与估算值对照校准），绝不回灌模型上下文
+      if (!usageMissing && usageCalls > 0) {
+        const estimate = Math.ceil(assembled.stats.systemChars / assembled.budget.charsPerToken);
+        collector?.intent(
+          'intent',
+          `token usage · 实测 prompt=${usagePrompt} completion=${usageCompletion}` +
+            ` · 固定段估算≈${estimate} · 调用数=${usageCalls}`
+        );
+      }
       // span 与主 run 同 id 关联，flush 后即可在 trace 视图按 run_id 回放
       collector?.flush(runId);
     } catch {
       /* 遥测失败不影响主流程 */
     }
   };
+
+  // 一轮可能有多次 iteration（每次都是一次独立模型调用），usage 必须累加。
+  // 任一 iteration 没返回 usage 就整轮留 null——不能把「部分成本」当总成本记。
+  let usagePrompt = 0;
+  let usageCompletion = 0;
+  let usageCalls = 0;
+  let usageMissing = false;
 
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 180000);
@@ -405,6 +458,26 @@ export async function* runBailianAgentTurn(opts: AgentTurnOptions): AsyncGenerat
   try {
     for (let iter = 0; iter < (maxIter ?? MAX_AGENT_ITERATIONS); iter++) {
       span.iterations = iter + 1;
+
+      // L0+ ③ 轮内预算守卫（架构增补 A9 / D2 的 guardBudget API）：
+      // 装配器只在 turn 开始时算一次，但工具结果会在循环里不断追加、把 messages 撑破。
+      // 这里每轮 stream 之前做一次**纯减法**：最旧 tool 结果→占位符，再旧工具对→整组删，
+      // 最后才动更早原文；system 与最近 2 轮绝不碰。裁剪结果只进只读 trace。
+      const guarded = guardBudget(messages, {
+        budget: assembled.budget,
+        // 与装配时给的历史额度同源：轮内膨胀的上限就是装配器算出的历史预算
+        allowedChars: assembled.allocation.historyChars + assembled.stats.currentChars,
+      });
+      if (guarded.truncated) {
+        messages.length = 0;
+        messages.push(...guarded.messages);
+        collector?.intent(
+          'intent',
+          `轮内预算守卫 · iter=${iter + 1} · 裁剪=${guarded.truncated}条` +
+            ` · used=${guarded.usedChars}c · overBudget=${guarded.overBudget}`
+        );
+      }
+
       let toolCalls: ToolCall[] = [];
       // 本轮文本先攒着，不直接吐——「空泛反问」护栏要等整句到底才能判定；
       // 但在「还可能是空泛反问」的观察窗内也憋住前几个字，避免空话已经展示给用户才补救。
@@ -429,6 +502,13 @@ export async function* runBailianAgentTurn(opts: AgentTurnOptions): AsyncGenerat
           // 仍在观察窗内：继续憋，不吐
         } else {
           toolCalls = chunk.toolCalls;
+          if (chunk.usage) {
+            usagePrompt += chunk.usage.promptTokens;
+            usageCompletion += chunk.usage.completionTokens;
+            usageCalls++;
+          } else {
+            usageMissing = true;
+          }
         }
       }
 

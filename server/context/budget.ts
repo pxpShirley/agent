@@ -146,3 +146,170 @@ export function allocate(budget: TokenBudget, usage: ContextUsage): Allocation {
     overBudget: usedTokens + reserve > effectiveTokens,
   };
 }
+
+// ============================================================
+// L0+ ③ · 轮内预算守卫（2026-12-11）
+// ============================================================
+//
+// 与 allocate() 的分工（架构增补 v3.1 A9 / v3.2 D2 要求拆成两个 API）：
+//   · allocate()   是 **turn 级**：主循环开始时算一次，决定历史能带多少；
+//   · guardBudget() 是 **iteration 级**：每轮 streamCompat() 之前调用，
+//     因为工具结果会在循环里不断追加，messages 会膨胀——装配时算得再准，
+//     也被后续 6 轮的工具返回撑破。
+//
+// 它只做**减法**，不做加法：不重新装配、不碰 system、不注入新内容。
+// 「唯一出口一次调用」的纪律因此不被破坏。
+
+/** 对话助手消息里的 tool_calls（与 OpenAI 兼容协议同形） */
+interface GuardToolCall {
+  id: string;
+  type?: string;
+  function?: { name?: string; arguments?: string };
+}
+
+export interface GuardOptions {
+  /** 本轮的预算配置（来自 createBudget） */
+  budget: TokenBudget;
+  /**
+   * 允许消息区占多少字符。默认由 budget 推导：
+   * min(window,cap) - reserve - 固定段估算。装配器会把 allocation.historyChars 传进来，
+   * 让「装配时给的历史额度」与「轮内能膨胀到的上限」是同一个数。
+   */
+  allowedChars?: number;
+  /** 不可裁剪的最近对话轮数（一轮=user+assistant）；默认 2 */
+  keepRecentTurns?: number;
+}
+
+export interface GuardResult {
+  messages: Array<Record<string, any>>;
+  /** 被裁剪的消息条数（占位替换也算 1 条） */
+  truncated: number;
+  /** 裁剪后仍超过可用额度 */
+  overBudget: boolean;
+  /** 裁剪后消息区的实测字符数 */
+  usedChars: number;
+  /** 裁剪后估算 token（字符数 / charsPerToken 向上取整） */
+  estimatedTokens: number;
+}
+
+/** 工具结果被裁剪后留下的占位符：保留 tool_call_id 配对，DeepSeek 才不会拒绝下一条消息 */
+export const TOOL_RESULT_PLACEHOLDER = '[已裁剪：工具结果超出轮内预算]';
+
+const countChars = (messages: Array<Record<string, any>>): number =>
+  messages.reduce((n, m) => {
+    // 估算按实际下发的内容：文本 + tool_calls 的 arguments
+    const text = typeof m.content === 'string' ? m.content.length : 0;
+    const calls = Array.isArray(m.tool_calls)
+      ? m.tool_calls.reduce(
+          (k: number, c: GuardToolCall) => k + String(c?.function?.arguments || '').length,
+          0
+        )
+      : 0;
+    return n + text + calls;
+  }, 0);
+
+/**
+ * 轮内预算守卫。纯函数：不改入参、不读库、不发请求。
+ *
+ * 裁剪顺序（不可颠倒——越靠前的信息密度越低）：
+ *   ① 最旧的 **tool 结果** → 用占位符替换（**不删除**：tool_call_id 必须有对应消息，
+ *      DeepSeek / 百炼对孤立的 assistant.tool_calls 严格报错）；
+ *   ② 最旧的 **工具调用对**（assistant 带 tool_calls + 它的 tool 消息）→ 整组删除；
+ *   ③ 更早的 **普通对话轮** → 整条删除，但 system 与最近 keepRecentTurns 轮绝不碰。
+ *
+ * 不变量：
+ *  · 入参数组不被修改（返回新数组）；
+ *  · system 消息恒在首位且内容不变；
+ *  · 最近 keepRecentTurns 轮的 user/assistant 原文不变；
+ *  · 每个保留的 assistant.tool_calls 都能在后续找到同 id 的 tool 消息。
+ */
+export function guardBudget(
+  messages: Array<Record<string, any>>,
+  opts: GuardOptions
+): GuardResult {
+  const input = Array.isArray(messages) ? messages : [];
+  const charsPerToken = positive(opts.budget.charsPerToken, CHARS_PER_TOKEN);
+  const allowed =
+    Number.isFinite(opts.allowedChars) && (opts.allowedChars as number) >= 0
+      ? Math.floor(opts.allowedChars as number)
+      : Math.max(
+          0,
+          Math.floor(
+            Math.max(MIN_EFFECTIVE_TOKENS, Math.min(opts.budget.windowTokens, opts.budget.capTokens)) *
+              charsPerToken -
+              opts.budget.reserveOutputTokens * charsPerToken
+          )
+        );
+  const keepTurns = Math.max(0, Math.floor(opts.keepRecentTurns ?? 2));
+
+  // 按引用复制，元素对象也浅复制（占位替换时不能改到入参的元素）
+  const work = input.map((m) => ({ ...m }));
+  let truncated = 0;
+
+  // 保护窗口：从后往前数最近 keepTurns 轮用户消息的索引，这些轮及其后的消息不动
+  const protectedFrom = (() => {
+    if (keepTurns <= 0) return work.length;
+    let seen = 0;
+    for (let i = work.length - 1; i >= 0; i--) {
+      if (work[i]?.role === 'user' && ++seen >= keepTurns) return i;
+    }
+    return 0;
+  })();
+
+  const fits = () => countChars(work) <= allowed;
+
+  // ① 最旧的 tool 结果 → 占位符（按 id 配对，只缩不删）
+  if (!fits()) {
+    for (let i = 0; i < protectedFrom && !fits(); i++) {
+      const m = work[i];
+      if (m?.role !== 'tool' || typeof m.content !== 'string') continue;
+      if (m.content.length <= TOOL_RESULT_PLACEHOLDER.length) continue;
+      m.content = TOOL_RESULT_PLACEHOLDER;
+      truncated++;
+    }
+  }
+
+  // ② 最旧的工具调用对 → 整组删（assistant + 其后紧跟的同批 tool 消息）
+  if (!fits()) {
+    for (let i = 0; i < protectedFrom && !fits(); ) {
+      const m = work[i];
+      if (m?.role !== 'assistant' || !Array.isArray(m.tool_calls) || !m.tool_calls.length) {
+        i++;
+        continue;
+      }
+      const ids = new Set((m.tool_calls as GuardToolCall[]).map((c) => c.id));
+      let j = i + 1;
+      while (j < work.length && work[j]?.role === 'tool' && ids.has(work[j]?.tool_call_id)) j++;
+      work.splice(i, j - i);
+      truncated++;
+      // i 不变：下一条消息现在挪到了这里
+    }
+  }
+
+  // ③ 更早的普通对话轮 → 从最旧的非 system 消息开始删
+  if (!fits()) {
+    for (let i = 1; i < protectedFrom && !fits(); ) {
+      const role = work[i]?.role;
+      if (role !== 'user' && role !== 'assistant') {
+        i++;
+        continue;
+      }
+      // 孤儿 tool 消息（其 assistant 已被删）一并清掉，避免残留配对错误
+      work.splice(i, 1);
+      truncated++;
+      while (i < work.length && work[i]?.role === 'tool') {
+        work.splice(i, 1);
+        truncated++;
+      }
+    }
+  }
+
+  const usedChars = countChars(work);
+  return {
+    messages: work,
+    truncated,
+    overBudget: usedChars > allowed,
+    usedChars,
+    estimatedTokens: Math.ceil(usedChars / charsPerToken),
+  };
+}

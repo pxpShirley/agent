@@ -22,6 +22,7 @@ import { createBudget, allocate } from './budget.js';
 import type { Allocation, TokenBudget } from './budget.js';
 import { SUMMARY_HEADER } from './summarize.js';
 import type { SummaryTurn } from './summarize.js';
+import { buildSkillSection } from '../skills/registry.js';
 
 export interface ToolDef {
   name: string;
@@ -154,6 +155,8 @@ export interface AssembledContext {
     droppedCount: number;
     /** 本轮推导出的摘要字符上限，供主循环压缩用 */
     summaryBudgetChars: number;
+    /** 本轮命中的 Skill（只读观测；expanded=false 表示命中但未展开） */
+    skills: Array<{ name: string; score: number; hits: string[]; expanded: boolean }>;
   };
 }
 
@@ -176,7 +179,16 @@ export function assembleContext(opts: AssembleOptions): AssembledContext {
   const prior = opts.systemOverride ? null : db.getSessionSummary(opts.sessionId);
   const summary = prior?.content ? prior.content : '';
   const summaryBlock = summary ? `\n\n# ${SUMMARY_HEADER}\n${summary}` : '';
-  const system = baseSystem + summaryBlock;
+
+  // P3 Skills：按本轮原话匹配，命中才展开做法。
+  // system 里只有 name + description 的目录（buildSystemPrompt 的 capabilities 段）
+  // 不够具体，做法必须按需注入；一次最多展开 2 个，防止一句话跨多域把上下文撑爆。
+  // systemOverride（调度器晨报）不注入——那条路径没有对话， Skill 也无的放矢。
+  const skills = opts.systemOverride
+    ? { text: '', matched: [] as Array<{ name: string; score: number; hits: string[]; expanded: boolean }> }
+    : buildSkillSection(message);
+  const skillBlock = skills.text ? `\n\n${skills.text}` : '';
+  const system = baseSystem + summaryBlock + skillBlock;
   const currentChars = opts.currentChars ?? message.length;
 
   const allocation = allocate(budget, {
@@ -219,6 +231,7 @@ export function assembleContext(opts: AssembleOptions): AssembledContext {
       summaryChars: summary.length,
       droppedCount: dropped.length,
       summaryBudgetChars,
+      skills: skills.matched,
     },
   };
 }

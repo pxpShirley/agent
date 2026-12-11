@@ -204,6 +204,11 @@ ensureColumn('agent_runs', 'parallel_rounds', 'parallel_rounds INTEGER');
 ensureColumn('agent_runs', 'latency_ms', 'latency_ms INTEGER');
 // 区分「用户说话」与「星澜主动开口」：没有它就无法统计主动服务的真实触发次数
 ensureColumn('agent_runs', 'source', 'source TEXT');
+// AI 范式升级（2026-12-11）：真实 token 用量。
+// ⚠️ 只有供应商在 SSE 末帧真返回 usage 时才写；采集不到一律 NULL，
+//    绝不拿 charsPerToken 估算值冒充实测——那会让「校准」变成自欺欺人。
+ensureColumn('agent_runs', 'prompt_tokens', 'prompt_tokens INTEGER');
+ensureColumn('agent_runs', 'completion_tokens', 'completion_tokens INTEGER');
 // 回填：加列之前的旧 run 没有 source。调度器发起的 run 一律用 `sched-` 前缀
 // （见 scheduler.ts），据此区分；其余视为用户对话。
 // 不回填的话，历史数据里主动服务的次数会被全部算成「用户说话」，统计直接失真。
